@@ -14,18 +14,25 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/sendfile.h>
+#include <time.h>
+#include <poll.h>
+#include <sys/time.h>
 
 #define LISTEN_BACKLOG 16
 #define REQUEST_BUF_SIZE 4096
 #define HEADER_BUFFER_SIZE 512
 #define MAX_REQUESTS_PER_CONNECTION 100
+#define IDLE_TIMEOUT_MS 5000
+#define HEADER_TIMEOUT_MS 10000
+#define SEND_TIMEOUT_SEC 10
 
 enum read_result {
     READ_OK,
     READ_CLOSED,
     READ_ERROR,
     READ_TOO_LARGE,
-    READ_BAD
+    READ_BAD,
+    READ_TIMEOUT
 };
 
 struct connection {
@@ -128,20 +135,71 @@ static int sendfile_all(int out_fd, int in_fd, off_t size) {
     return 0;
 }
 
+/* Returns the current time in milliseconds, from a clock that only moves
+   forward. Only differences between two calls are meaningful. */
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
+ * Waits until fd has something to read (data, the other side closing, or
+ * an error), or until the time on the monotonic clock reaches deadline (a
+ * value from now_ms). Returns 1 if fd is ready, so recv won't block; 0 if
+ * the deadline passed first; or -1 if poll failed (errno is set).
+ * A signal interrupting the wait doesn't extend it: the remaining time is
+ * recalculated from deadline.
+ */
+static int wait_readable(int fd, long long deadline) {
+    for (;;) {
+        long long remaining = deadline - now_ms();
+
+        if (remaining <= 0) {
+            return 0;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        int n = poll(&pfd, 1, (int)remaining);
+
+        if (n > 0) {
+            return 1;
+        }
+
+        if (n == 0) {
+            return 0;
+        }
+
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
 /*
  * Reads from conn's socket until conn->buf holds a complete HTTP header
  * section, ending in "\r\n\r\n". Bytes already in the buffer (left over
  * from an earlier request) are checked first, so recv is only called when
  * they don't already hold a complete header section. The buffer is kept
  * '\0'-terminated, with one byte always free for the terminator.
+ * Waits at most IDLE_TIMEOUT_MS for a request to start (while the buffer
+ * is empty), then at most HEADER_TIMEOUT_MS from its first byte for the
+ * header section to finish, however the bytes are spread out.
  * On READ_OK, *header_len is the length of the header section, including
  * the "\r\n\r\n"; any bytes after it are the start of the next request.
- * Returns READ_TOO_LARGE if the buffer fills up without a complete header
- * section, READ_BAD if a '\0' byte arrives, READ_CLOSED if the client
- * closes first (conn->len is 0 if it closed between requests), and
- * READ_ERROR if recv fails (the reason is printed).
+ * Returns READ_TIMEOUT if a deadline passes (conn->len is 0 if no request
+ * had started), READ_TOO_LARGE if the buffer fills up without a complete
+ * header section, READ_BAD if a '\0' byte arrives, READ_CLOSED if the
+ * client closes first (conn->len is 0 if it closed between requests), and
+ * READ_ERROR if poll or recv fails (the reason is printed).
  */
 static enum read_result read_request(struct connection *conn, size_t *header_len) {
+    long long deadline = now_ms() + (conn->len == 0 ? IDLE_TIMEOUT_MS : HEADER_TIMEOUT_MS);
+
     for (;;) {
         char *end = strstr(conn->buf, "\r\n\r\n");
         if (end != NULL) {
@@ -153,6 +211,17 @@ static enum read_result read_request(struct connection *conn, size_t *header_len
             return READ_TOO_LARGE;
         }
 
+        int ready = wait_readable(conn->fd, deadline);
+
+        if (ready == 0) {
+            return READ_TIMEOUT;
+        }
+
+        if (ready == -1) {
+            perror("poll");
+            return READ_ERROR;
+        }
+
         ssize_t n = recv(conn->fd, conn->buf + conn->len, REQUEST_BUF_SIZE - 1 - conn->len, 0);
 
         if (n == 0) {
@@ -160,10 +229,12 @@ static enum read_result read_request(struct connection *conn, size_t *header_len
         } else if (n == -1) {
             perror("recv");
             return READ_ERROR;
-        } else {
-            if (memchr(conn->buf + conn->len, '\0', (size_t)n) != NULL) {
-                return READ_BAD;
-            }
+        } else if (memchr(conn->buf + conn->len, '\0', (size_t)n) != NULL) {
+            return READ_BAD;
+        }
+
+        if (conn->len == 0) {
+            deadline = now_ms() + HEADER_TIMEOUT_MS;
         }
 
         conn->len += (size_t)n;
@@ -536,6 +607,22 @@ static int handle_request(struct connection *conn, size_t header_len, const char
 }
 
 /*
+ * Limits how long a send on fd can block without making any progress to
+ * SEND_TIMEOUT_SEC; after that, the send fails with EAGAIN. A client that
+ * reads slowly but steadily is unaffected. Prints a message if the option
+ * can't be set, and carries on without it.
+ */
+static void set_send_timeout(int fd) {
+    struct timeval tv;
+    tv.tv_sec = SEND_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == -1) {
+        perror("setsockopt SO_SNDTIMEO");
+    }
+}
+
+/*
  * Keeps reading requests until the connection should close:
  * reads requests from client_fd and responds to
  * each, logging one line per request. Bytes after a request's header
@@ -549,6 +636,8 @@ static void handle_connection(int client_fd, const char *peer, const char *docro
     conn.peer = peer;
     conn.len = 0;
     conn.buf[0] = '\0';
+
+    set_send_timeout(conn.fd);
 
     for (;;) {
         size_t header_len;
@@ -566,13 +655,21 @@ static void handle_connection(int client_fd, const char *peer, const char *docro
                     status = 400;
                     send_error(conn.fd, status, "", 0);
                     break;
+                case READ_TIMEOUT:
+                    if (conn.len > 0) {
+                        status = 408;
+                        send_error(conn.fd, status, "", 0);
+                    }
+                    break;
                 case READ_CLOSED:
                 case READ_ERROR:
                 case READ_OK:
                     break;
             }
 
-            if (!(rr == READ_CLOSED && conn.len == 0 && requests > 0)) {
+            int idle_end = (rr == READ_CLOSED || rr == READ_TIMEOUT) && conn.len == 0 && requests > 0;
+
+            if (!idle_end) {
                 log_request(conn.peer, NULL, status, 0);
             }
             break;
