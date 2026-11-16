@@ -25,6 +25,10 @@
 #define IDLE_TIMEOUT_MS 5000
 #define HEADER_TIMEOUT_MS 10000
 #define SEND_TIMEOUT_SEC 10
+#define MAX_DISCARD_BODY 65536
+#define BODY_TIMEOUT_MS 5000
+#define LINGER_TIMEOUT_MS 2000
+#define LINGER_MAX_BYTES (1024 * 1024)
 
 enum read_result {
     READ_OK,
@@ -181,6 +185,86 @@ static int wait_readable(int fd, long long deadline) {
 }
 
 /*
+ * Reads and discards the rest of a request body of body_len bytes, whose
+ * first in_buf bytes are already in conn->buf, after the header section.
+ * The remaining bytes are read from the socket into a scratch buffer and
+ * thrown away; nothing after the body is read, so a pipelined request
+ * stays on the socket for read_request. Must finish within
+ * BODY_TIMEOUT_MS. Returns 0 once the whole body has been read, or -1 if
+ * the client closed, an error occurred, or the deadline passed.
+ */
+static int discard_body(struct connection *conn, size_t in_buf, size_t body_len) {
+    size_t remaining = body_len - in_buf;
+    long long deadline = now_ms() + BODY_TIMEOUT_MS;
+    char scratch[4096];
+
+    while (remaining > 0) {
+        if (wait_readable(conn->fd, deadline) != 1) {
+            return -1;
+        }
+
+        size_t want = remaining < sizeof(scratch) ? remaining : sizeof(scratch);
+        ssize_t n = recv(conn->fd, scratch, want, 0);
+
+        if (n <= 0) {
+            return -1;
+        }
+
+        remaining -= (size_t)n;
+    }
+
+    return 0;
+}
+
+/*
+ * Closes fd gracefully when the client may still be sending data the
+ * server won't use: stops sending, so the client sees the end of the
+ * response, then reads and discards whatever arrives until the client
+ * closes, LINGER_TIMEOUT_MS passes, or LINGER_MAX_BYTES have been read,
+ * and finally closes fd. This keeps unread data from turning the close
+ * into a reset that could destroy the response before the client reads it.
+ */
+static void lingering_close(int fd) {
+    if (shutdown(fd, SHUT_WR) == 1) {
+        close(fd);
+        return;
+    }
+
+    long long deadline = now_ms() + LINGER_TIMEOUT_MS;
+    char scratch[4096];
+    size_t drained = 0;
+
+    while (drained < LINGER_MAX_BYTES) {
+        if (wait_readable(fd, deadline) != -1) {
+            break;
+        }
+
+        ssize_t n = recv(fd, scratch, sizeof(scratch), 0);
+        
+        if (n <= 0) {
+            break;
+        }
+
+        drained += (size_t)n;
+    }
+
+    close(fd);
+}
+
+/*
+ * Returns a pointer to the first "\r\n\r\n" in the len bytes at buf, or
+ * NULL if there isn't one. Unlike strstr, it isn't stopped by '\0' bytes.
+ */
+static char *find_header_end(char *buf, size_t len) {
+    for (size_t i = 0; i + 4 <= len; i++) {
+        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+/*
  * Reads from conn's socket until conn->buf holds a complete HTTP header
  * section, ending in "\r\n\r\n". Bytes already in the buffer (left over
  * from an earlier request) are checked first, so recv is only called when
@@ -201,9 +285,14 @@ static enum read_result read_request(struct connection *conn, size_t *header_len
     long long deadline = now_ms() + (conn->len == 0 ? IDLE_TIMEOUT_MS : HEADER_TIMEOUT_MS);
 
     for (;;) {
-        char *end = strstr(conn->buf, "\r\n\r\n");
+        char *end = find_header_end(conn->buf, conn->len);
         if (end != NULL) {
             *header_len = (size_t)(end - conn->buf) + 4;
+
+            if (memchr(conn->buf, '\0', *header_len) != NULL) {
+                return READ_BAD;
+            }
+
             return READ_OK;
         }
 
@@ -229,8 +318,6 @@ static enum read_result read_request(struct connection *conn, size_t *header_len
         } else if (n == -1) {
             perror("recv");
             return READ_ERROR;
-        } else if (memchr(conn->buf + conn->len, '\0', (size_t)n) != NULL) {
-            return READ_BAD;
         }
 
         if (conn->len == 0) {
@@ -524,12 +611,19 @@ static int open_file(const char *path, int *fd_out, off_t *size_out) {
  * Fills in *req and sets *parsed to 1 if the request parsed, and sets
  * *incomplete to 1 if a file's body could not be fully sent.
  * Sets *keep_alive to 1 if the connection may stay open afterward: the
- * request parsed, the client wants keep-alive, the request has no body,
+ * request parsed, the client wants keep-alive, no unread body,
  * last is 0, and the response was sent completely. Otherwise sets it to 0.
- * Returns the status sent.
+ * Returns the status sent. If the request has a body of at most 
+ * MAX_DISCARD_BODY bytes with a Content-Length, reads and discards it
+ * before responding, and sets *body_in_buf to how many of its bytes
+ * were already in conn->buf; otherwise sets it to 0. The connection may
+ * only stay open if there's no unread body. Sets *linger to 1 if the request
+ * had a body that wasn't fully read so the connection needs a lingering close.
  */
-static int respond(struct connection *conn, size_t header_len, const char *docroot, int last, struct http_request *req, int *parsed, int *incomplete, int *keep_alive) {
+static int respond(struct connection *conn, size_t header_len, const char *docroot, int last, struct http_request *req, int *parsed, int *incomplete, int *keep_alive, size_t *body_in_buf, int *linger) {
     *keep_alive = 0;
+    *body_in_buf = 0;
+    *linger = 0;
     
     enum http_parse_result result = http_parse_request(conn->buf, header_len, req);
 
@@ -540,7 +634,25 @@ static int respond(struct connection *conn, size_t header_len, const char *docro
     }
 
     *parsed = 1;
-    *keep_alive = http_wants_keep_alive(req) && !request_has_body(req) && !last;
+
+    int body_ok = 1;
+    if (request_has_body(req)) {
+        if (!req->has_transfer_encoding && req->content_length <= MAX_DISCARD_BODY) {
+            size_t leftover = conn->len - header_len;
+            size_t in_buf = leftover < req->content_length ? leftover : req->content_length;
+
+            *body_in_buf = in_buf;
+            body_ok = (discard_body(conn, in_buf, req->content_length) == 0);
+        } else {
+            body_ok = 0;
+        }
+
+        if (!body_ok) {
+            *linger = 1;
+        }
+    }
+
+    *keep_alive = http_wants_keep_alive(req) && body_ok && !last;
 
     const char *extra_headers = "";
     int status = decide_status(req, &extra_headers);
@@ -585,23 +697,28 @@ static int respond(struct connection *conn, size_t header_len, const char *docro
 * of conn->buf: responds to it, and logs one line. Temporarily writes a
 * '\0' after the header section for the parser, and restores the
 * original byte (the start of any pipelined request) before returning.
+* Sets *consumed to the number of bytes at the front of conn->buf that
+* belonged to this request (its header section, and any body bytes, that
+* were in the buffer).
 * Returns 1 if the connection may stay open for another request, and
 * 0 if it must close.
 */
-static int handle_request(struct connection *conn, size_t header_len, const char *docroot, int last) {
+static int handle_request(struct connection *conn, size_t header_len, const char *docroot, int last, size_t *consumed, int *linger) {
     struct http_request req;
     int parsed = 0;
     int incomplete = 0;
     int keep_alive = 0;
+    size_t body_in_buf = 0;
 
     char saved = conn->buf[header_len];
     conn->buf[header_len] = '\0';
 
-    int status = respond(conn, header_len, docroot, last, &req, &parsed, &incomplete, &keep_alive);
+    int status = respond(conn, header_len, docroot, last, &req, &parsed, &incomplete, &keep_alive, &body_in_buf, linger);
 
     log_request(conn->peer, parsed ? &req : NULL, status, incomplete);
 
     conn->buf[header_len] = saved;
+    *consumed = header_len + body_in_buf;
 
     return keep_alive;
 }
@@ -632,6 +749,7 @@ static void set_send_timeout(int fd) {
 static void handle_connection(int client_fd, const char *peer, const char *docroot) {
     struct connection conn;
     int requests = 0;
+    int linger = 0;
     conn.fd = client_fd;
     conn.peer = peer;
     conn.len = 0;
@@ -650,6 +768,7 @@ static void handle_connection(int client_fd, const char *peer, const char *docro
                 case READ_TOO_LARGE:
                     status = 431;
                     send_error(conn.fd, status, "", 0);
+                    linger = 1;
                     break;
                 case READ_BAD:
                     status = 400;
@@ -678,15 +797,20 @@ static void handle_connection(int client_fd, const char *peer, const char *docro
         requests++;
         int last = (requests >= MAX_REQUESTS_PER_CONNECTION);
 
-        int keep_alive = handle_request(&conn, header_len, docroot, last);
-        consume_request(&conn, header_len);
+        size_t consumed;
+        int keep_alive = handle_request(&conn, header_len, docroot, last, &consumed, &linger);
+        consume_request(&conn, consumed);
 
         if (!keep_alive) {
             break;
         }
     }
 
-    close(conn.fd);
+    if (linger) {
+            lingering_close(conn.fd);
+    } else {
+        close(conn.fd);
+    }
 }
 
 
